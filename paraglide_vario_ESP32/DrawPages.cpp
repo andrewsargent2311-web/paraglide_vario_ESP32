@@ -29,7 +29,7 @@ static bool airspaceScanIsFresh() {
 static bool getDisplayAglM(float& aglM) {
   const bool baroFresh = millis() - lastSuccessfulBaroSample < 1000UL;
   const bool gpsFresh = gps.location.isValid() && gps.location.age() < 2000;
-  const bool sourcesValid = bmpOK && windowCount > 0 && !qnhIsFallback &&
+  const bool sourcesValid = baroAvailable() && windowCount > 0 && !qnhIsFallback &&
                             baroFresh && gpsFresh && groundElevationValid;
   const float currentAglM = currentAltitudeM - (groundElevationFt / 3.28084f);
   return aglDisplayBuffer.update(sourcesValid, currentAglM, millis(), aglM);
@@ -556,7 +556,7 @@ static void formatHoriValue(char* buf, size_t len, bool valid, float km) {
 // altitude above sea level (same reference as the ALTITUDE box), so it needs
 // a calibrated QNH; otherwise falls back to "--".
 static void formatCloudBaseValue(char* buf, size_t len) {
-  if (bmpOK && windowCount > 0 && qnhCalibrated && !isnan(cloudBaseAboveM)) {
+  if (baroAvailable() && windowCount > 0 && qnhCalibrated && !isnan(cloudBaseAboveM)) {
     float baseM = currentAltitudeM + cloudBaseAboveM;
     snprintf(buf, len, "%d%s", (int)roundf(altitudeToDisplay(baseM)), altitudeUnitLabel());
   } else {
@@ -607,7 +607,7 @@ void drawParagliderPage() {
     top + 14,
     "ALTITUDE");
 
-  if (bmpOK && windowCount > 0) {
+  if (baroAvailable() && windowCount > 0) {
 
     snprintf(
       buffer,
@@ -707,7 +707,7 @@ void drawParagliderPage() {
     top + rowH + 14,
     "CLIMB RATE");
 
-  if (bmpOK && windowCount >= 3) {
+  if (baroAvailable() && windowCount >= 3) {
 
     snprintf(
       buffer,
@@ -785,7 +785,7 @@ void drawParagliderPage() {
     "GLIDE RATIO");
 
   bool glideValid =
-    bmpOK && gps.speed.isValid() && gps.speed.age() < 2000 &&
+    baroAvailable() && gps.speed.isValid() && gps.speed.age() < 2000 &&
     currentClimbRateAvgMS < -CLIMB_DEADBAND_MS && currentClimbRateAvgMS > -20.0f;
 
   if (glideValid) {
@@ -2473,7 +2473,7 @@ void drawADSBPage() {
   // of it. The altitude matches what the box below shows the pilot.
   airspaceBarValid = false;
   if (haveGpsFix && (adsbAirspaceGroupMask != 0 || airspaceInfoBarEnabled)) {
-    const float myAltFeetForAirspace = (bmpOK && windowCount > 0)
+    const float myAltFeetForAirspace = (baroAvailable() && windowCount > 0)
       ? currentAltitudeM * 3.28084f : myAltitudeFeet;
     drawAirspaceOutlines(cx, cy, r, MY_LAT, MY_LON, MAX_RADIUS_KM,
                          isMoving ? gliderHeading : 0.0f, myAltFeetForAirspace);
@@ -2494,7 +2494,7 @@ void drawADSBPage() {
 
   char altitudeText[24];
 
-  if (bmpOK && windowCount > 0) {
+  if (baroAvailable() && windowCount > 0) {
     snprintf(altitudeText, sizeof(altitudeText), "ALT: %d%s", (int)roundf(altitudeToDisplay(currentAltitudeM)), altitudeUnitLabel());
   } else {
     snprintf(altitudeText, sizeof(altitudeText), "ALT: --%s", altitudeUnitLabel());
@@ -2810,7 +2810,7 @@ void drawParamotorPage() {
   u8g2.setFont(u8g2_font_helvB10_tf);
   u8g2.drawStr(5, top + 14, "ALTITUDE");
 
-  if (bmpOK && windowCount > 0) {
+  if (baroAvailable() && windowCount > 0) {
     snprintf(buffer, sizeof(buffer), "%d", (int)roundf(altitudeToDisplay(currentAltitudeM)));
     drawLargeValueWithSmallUnit(colW / 2, top + rowH / 2 + 20, colW - 10, buffer, altitudeUnitLabel());
   } else {

@@ -13,10 +13,15 @@
 // but it can never see or pair with phones/headsets/etc. using Classic
 // BT profiles the way a phone's Bluetooth settings screen does.
 //
-// PROTOCOL: the nRF52840 engine meter advertises the Nordic UART Service
-// (NUS) and notifies ASCII NMEA-style EMS and PEMBAT sentences on its TX
-// characteristic. Notifications are reassembled into CRLF/LF-delimited
-// lines before validation and decoded updates are exposed below.
+// PROTOCOL: two kinds of peripheral are supported, one at a time:
+//  - the nRF52840 engine meter advertises the Nordic UART Service (NUS)
+//    and notifies ASCII NMEA-style EMS and PEMBAT sentences on its TX
+//    characteristic. Notifications are reassembled into CRLF/LF-delimited
+//    lines before validation and decoded updates are exposed below.
+//  - a Stodeus UltraBip GPS-vario uses the HM-10 style FFE0/FFE1 serial
+//    service and streams NMEA GGA/RMC + $LK8EX1; bleNmeaPump() feeds the
+//    GPS fixes to the shared TinyGPSPlus in place of the wired GPS and
+//    keeps the pressure for the vario (see BleNmeaFeed.h).
 //
 // This file requires the "NimBLE-Arduino" library (h2zero) instead of the
 // arduino-esp32 core's bundled classic BLE library -- install it via
@@ -116,5 +121,29 @@ extern volatile uint32_t engineHoursX100;   // engine hours x100 from PEMHRS sen
 extern volatile bool engineHoursValid;      // false until the first PEMHRS arrives; cleared when the meter goes quiet
 extern volatile bool engineEgtFault; // true if the EGT thermocouple amp reported a fault (open/short circuit)
 extern volatile bool engineChtFault; // same, for the CHT channel
+
+// =====================================================
+// BLUETOOTH GPS-VARIO (Stodeus UltraBip)
+//
+// Call bleNmeaPump() every loop() pass, BEFORE draining the wired GPS UART
+// and before the vario update, and only from loop() (Core 1 -- the task
+// that owns `gps` and the vario). It encodes the Bluetooth GPS's GGA/RMC
+// fixes into `gps` and returns true while the Bluetooth GPS is the active
+// source; the caller must then discard the wired receiver's bytes instead
+// of encoding them. Returns false (wired GPS in charge) when no Bluetooth
+// GPS fix arrived for BleNmeaFeed::kGpsFixTimeout_ms -- not connected, out
+// of range, or no fix yet.
+// =====================================================
+class TinyGPSPlus;
+[[nodiscard]] bool bleNmeaPump(TinyGPSPlus& gps);
+
+// Last result of bleNmeaPump(), safe to read from any task (menu, display).
+[[nodiscard]] bool bleGpsInUse();
+
+// Bluetooth barometric pressure ($LK8EX1), loop() only, after bleNmeaPump().
+// bleBaroFresh(): samples arrived within BleNmeaFeed::kBaroTimeout_ms.
+// bleBaroTakeSample(): the newest sample, handed out once (false = none new).
+[[nodiscard]] bool bleBaroFresh();
+[[nodiscard]] bool bleBaroTakeSample(float& pressure_hPa, uint32_t& sample_ms);
 
 #endif  // BLE_MANAGER_H

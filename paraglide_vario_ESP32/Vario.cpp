@@ -7,7 +7,7 @@
 
 Adafruit_BMP5xx bmp;
 bool bmpOK = false;
-float currentPressureHpa = NAN;   // latest BMP580 pressure, hPa
+float currentPressureHpa = NAN;   // latest baro pressure (BMP580 or Bluetooth), hPa
 
 float altWindow[CLIMB_WINDOW_N];
 unsigned long timeWindow[CLIMB_WINDOW_N];
@@ -61,9 +61,15 @@ bool initBaro() {
   return bmpOK;
 }
 
+// Fresh = some baro source (internal BMP580 or Bluetooth) delivered a
+// processed sample within the last 2 s.
 bool baroIsFresh() {
-  return bmpOK && lastSuccessfulBaroSample != 0 &&
+  return lastSuccessfulBaroSample != 0 &&
          (uint32_t)(millis() - (uint32_t)lastSuccessfulBaroSample) < 2000UL;
+}
+
+bool baroAvailable() {
+  return bmpOK || baroIsFresh();
 }
 
 bool baroAltitudeTrusted() {
@@ -248,38 +254,42 @@ static void feedClimbEstimators(float fixedRefAltM, uint32_t sampleMs) {
 }
 
 //=====================================================
-//VARIO: sample baro, update the climb-rate estimator
+//VARIO: baro samples (internal BMP580 or Bluetooth) -> QNH, altitude,
+//climb-rate estimator
 //=====================================================
-void updateVario() {
-  // Temporary throttled diagnostics -- ALTITUDE/CLIMB RATE only need
-  // bmpOK && windowCount > 0, which is completely independent of GPS,
-  // so if those boxes are stuck on "--" the cause has to be here: either
-  // dataReady()/performReading() failing every call, or this function
-  // not running at all. Prints at most once every 2s so it won't flood
-  // the serial monitor. Safe to remove once the real cause is found.
-  static unsigned long lastVarioDebug = 0;
-  bool debugNow = (millis() - lastVarioDebug >= 2000);
 
+// Throttles the [VARIO DEBUG] prints to at most one every 2 s.
+static unsigned long lastVarioDebug = 0;
 
-  if (!bmp.performReading()) {
-    varioDiag.readFailures++;
-    expireStaleClimbRate(millis());
-    if (debugNow) {
-      Serial.println("[VARIO DEBUG] bmp.performReading() FAILED -- skipping this cycle");
-      lastVarioDebug = millis();
-    }
-    return;
-  }
+// QNH averaging window state -- see updateQnhCalibration(). File scope (not
+// function statics) so a baro source change can abandon a running window.
+static bool qnhAvgActive = false;
+static unsigned long qnhAvgStartMs = 0;
+static double qnhAvgAltSum = 0.0;
+static double qnhAvgPressureSum = 0.0;
+static uint16_t qnhAvgCount = 0;
+static uint32_t lastGpsAltAge = UINT32_MAX;
+// Set when a real GPS calibration succeeds; the 15-minute refresh timer
+// is measured from that moment (not from boot).
+static unsigned long lastQnhCalibrationMs = 0;
 
-  // One timestamp for this sample, taken right after the read. Everything
-  // below (outlier gate, window, Kalman filter) uses it, instead of each
-  // calling millis() again after QNH work and Serial prints have run.
-  lastSuccessfulBaroSample = millis();
-  const uint32_t sampleMs = (uint32_t)lastSuccessfulBaroSample;
-  recordReadTiming(sampleMs);
-  printVarioDiagnosticsIfDue(sampleMs);
-  currentPressureHpa = bmp.pressure;
+// Which sensor delivered the previous processed sample, and when the
+// internal BMP580 last delivered one (for internalBaroFresh()).
+static BaroSource lastBaroSource = BaroSource::kInternal;
+static bool haveBaroSource = false;
+static uint32_t lastInternalBaroMs = 0;
+static bool haveInternalBaro = false;
 
+// Same formula as Adafruit_BMP5xx::readAltitude(), but on a pressure we
+// already have -- readAltitude() would trigger another sensor read, and a
+// Bluetooth sample has no sensor to read.
+static float pressureAltitudeM(float pressureHpa, float seaLevelHpa) {
+  return 44330.0f * (1.0f - powf(pressureHpa / seaLevelHpa, 0.1903f));
+}
+
+// QNH from GPS altitude: first good fix, upgrade from the fallback, and a
+// refresh every QNH_RECALIBRATION_INTERVAL_MS. See the comments inside.
+static void updateQnhCalibration(float pressureHpa, bool debugNow) {
   // Thresholds relaxed from the original (satellites >= 6, HDOP <= 2.5)
   // after real-world testing on a hillside site never held a fix that
   // strict for the full averaging window, even with a clear sky. >= 5
@@ -302,22 +312,7 @@ void updateVario() {
   // Averages GPS altitude over QNH_GPS_AVERAGE_MS of continuous
   // good-quality fixes rather than calibrating off a single instantaneous
   // sample -- see QNH_GPS_AVERAGE_MS's comment above for why a one-shot
-  // sample proved unreliable in real-world testing. qnhAvgActive/
-  // qnhAvgStartMs/qnhAvgAltSum/qnhAvgCount persist this averaging window
-  // across calls; static rather than global since nothing outside this
-  // function needs them. lastQnhCalibrationMs tracks when calibration
-  // last actually succeeded, so the periodic-recalibration check below
-  // has something to measure from.
-  static bool qnhAvgActive = false;
-  static unsigned long qnhAvgStartMs = 0;
-  static double qnhAvgAltSum = 0.0;
-  static double qnhAvgPressureSum = 0.0;
-  static uint16_t qnhAvgCount = 0;
-  static uint32_t lastGpsAltAge = UINT32_MAX;
-  // Set when a real GPS calibration succeeds; the 15-minute refresh timer
-  // is measured from that moment (not from boot).
-  static unsigned long lastQnhCalibrationMs = 0;
-
+  // sample proved unreliable in real-world testing.
   bool qnhRecalibrationDue =
     qnhCalibrated && !qnhIsFallback &&
     (millis() - lastQnhCalibrationMs >= QNH_RECALIBRATION_INTERVAL_MS);
@@ -335,12 +330,7 @@ void updateVario() {
       lastGpsAltAge = gps.altitude.age();  // don't count the fix already on hand twice
     }
 
-    // Only bank a sample once per fresh GPS sentence. isUpdated() clears
-    // itself on read, so this can't double-count the same fix just
-    // because updateVario() runs far more often than the GPS module
-    // actually reports a new position (typically 1Hz) -- without this
-    // check, a single fix held between GPS updates would get counted
-    // once per updateVario() call and dominate the average.
+    // Only bank a sample once per fresh GPS sentence.
     // NOTE: don't use gps.altitude.isUpdated() here. TinyGPSPlus clears
     // that flag whenever ANYONE reads altitude.feet()/meters(), and
     // loop() reads it every pass, so this function almost never saw it
@@ -349,7 +339,7 @@ void updateVario() {
     uint32_t altAge = gps.altitude.age();
     if (altAge < lastGpsAltAge) {
       qnhAvgAltSum += gps.altitude.meters();
-      qnhAvgPressureSum += bmp.pressure;
+      qnhAvgPressureSum += pressureHpa;
       qnhAvgCount++;
     }
     lastGpsAltAge = altAge;
@@ -396,26 +386,66 @@ void updateVario() {
                       qnhAvgCount, QNH_GPS_MIN_SAMPLES);
       }
 
-      // Reset either way -- a successful non-recalibration calibration
-      // means this whole block won't fire again until the next
-      // QNH_RECALIBRATION_INTERVAL_MS comes due (the qnhCalibrated &&
-      // !qnhIsFallback && recalibration-due check above); a failed/
-      // underfilled window just starts a fresh attempt on the next good
-      // fix, same as before.
+      // Reset either way -- a successful calibration means this block
+      // won't fire again until the next QNH_RECALIBRATION_INTERVAL_MS; a
+      // failed/underfilled window starts a fresh attempt on the next good fix.
       qnhAvgActive = false;
     }
 
   } else {
 
-    // Either GPS quality isn't good enough right now, or we're already
-    // calibrated and not yet due for a recalibration -- either way,
-    // abandon any in-progress averaging window rather than let a
-    // dropped-out stretch silently count toward it. A later good fix
-    // starts a fresh window from scratch. (No-op most of the time once
-    // already calibrated, since qnhAvgActive is already false between
-    // recalibration windows.)
+    // GPS quality isn't good enough right now, or we're already
+    // calibrated and not yet due for a recalibration -- abandon any
+    // in-progress averaging window rather than let a dropped-out stretch
+    // silently count toward it.
     qnhAvgActive = false;
   }
+}
+
+// The internal BMP580 and the Bluetooth vario never read exactly the same
+// pressure (sensor offset, different height on the pilot). Mixing them in
+// one estimator would read that offset as a climb or sink spike, so a
+// source change restarts the climb-rate estimators and abandons a running
+// QNH averaging window. A calibrated QNH is shifted so the displayed
+// altitude carries on where it was instead of jumping by the offset.
+static void handleBaroSourceChange(float pressureHpa, BaroSource source) {
+  const bool sourceChanged = haveBaroSource && source != lastBaroSource;
+  lastBaroSource = source;
+  haveBaroSource = true;
+  if (!sourceChanged) return;
+
+  Serial.printf("[VARIO] Baro source: %s\n",
+                source == BaroSource::kBluetooth ? "Bluetooth" : "internal BMP580");
+  currentClimbRateMS = 0.0f;
+  resetClimbRateAverage();
+  varioKalman.reset();
+  windowCount = 0;
+  windowIndex = 0;
+  haveAcceptedSample = false;
+  qnhAvgActive = false;
+
+  if (qnhCalibrated && !qnhIsFallback && isfinite(currentAltitudeM)) {
+    const float keptQnh =
+      pressureHpa / powf(1.0f - (currentAltitudeM / 44330.0f), 1.0f / 0.1903f);
+    if (keptQnh >= 850.0f && keptQnh <= 1100.0f) currentQNH = keptQnh;
+  }
+}
+
+// Everything after the sensor read, shared by both baro sources.
+static void processBaroSample(float pressureHpa, uint32_t sampleMs, BaroSource source) {
+  const bool debugNow = (millis() - lastVarioDebug >= 2000);
+
+  handleBaroSourceChange(pressureHpa, source);
+
+  // One timestamp for this sample. Everything below (outlier gate, window,
+  // Kalman filter) uses it, instead of each calling millis() again after
+  // QNH work and Serial prints have run.
+  lastSuccessfulBaroSample = sampleMs;
+  recordReadTiming(sampleMs);
+  printVarioDiagnosticsIfDue(sampleMs);
+  currentPressureHpa = pressureHpa;
+
+  updateQnhCalibration(pressureHpa, debugNow);
 
   // Altitude for the climb-rate window uses a FIXED reference (standard
   // 1013.25 hPa), NOT currentQNH. QNH gets replaced by a GPS-derived value
@@ -425,7 +455,7 @@ void updateVario() {
   // a huge climb/sink spike. Climb RATE doesn't depend on the reference, so
   // the window stays on the fixed one and only currentAltitudeM (display,
   // AGL, logging) gets the QNH-corrected value.
-  float newAltitudeM = bmp.readAltitude(SEA_LEVEL_QNH_DEFAULT);
+  float newAltitudeM = pressureAltitudeM(pressureHpa, SEA_LEVEL_QNH_DEFAULT);
 
   // ------------------------------------------------------------------
   // Outlier rejection -- guards against a single corrupted I2C read
@@ -462,20 +492,51 @@ void updateVario() {
   }
 
   // QNH-corrected altitude for everything that shows or logs altitude.
-  currentAltitudeM = bmp.readAltitude(currentQNH);
+  currentAltitudeM = pressureAltitudeM(pressureHpa, currentQNH);
   currentPressureAltStdM = newAltitudeM;
 
   // Fixed-reference altitude into the estimators, see above.
   feedClimbEstimators(newAltitudeM, sampleMs);
+}
 
-  // if (debugNow) {
-  //   Serial.printf(
-  //     "[VARIO DEBUG] OK -- pressure=%.2f hPa, QNH=%.2f (calibrated=%d, fallback=%d), "
-  //     "altitude=%.1f m, windowCount=%d, climb=%.2f m/s\n",
-  //     bmp.pressure, currentQNH, qnhCalibrated, qnhIsFallback,
-  //     currentAltitudeM, windowCount, currentClimbRateMS);
-  //   lastVarioDebug = millis();
-  // }
+void updateVario() {
+  if (!bmp.performReading()) {
+    varioDiag.readFailures++;
+    expireStaleClimbRate(millis());
+    if (millis() - lastVarioDebug >= 2000) {
+      Serial.println("[VARIO DEBUG] bmp.performReading() FAILED -- skipping this cycle");
+      lastVarioDebug = millis();
+    }
+    return;
+  }
+  const uint32_t sampleMs = millis();  // taken right after the read
+  lastInternalBaroMs = sampleMs;
+  haveInternalBaro = true;
+  processBaroSample(bmp.pressure, sampleMs, BaroSource::kInternal);
+}
+
+void updateVarioFromPressure(float pressureHpa, uint32_t sampleMs) {
+  // Range-checked by the NMEA parser already; checked again here because
+  // this is the vario's own entry point for an external source.
+  if (!isfinite(pressureHpa) || pressureHpa < 300.0f || pressureHpa > 1100.0f) {
+    varioDiag.readFailures++;
+    expireStaleClimbRate(millis());
+    return;
+  }
+  processBaroSample(pressureHpa, sampleMs, BaroSource::kBluetooth);
+}
+
+bool internalBaroFresh() {
+  return bmpOK && haveInternalBaro &&
+         (uint32_t)(millis() - lastInternalBaroMs) < VARIO_STALE_TIMEOUT_MS;
+}
+
+bool varioUsingBluetoothBaro() {
+  return haveBaroSource && lastBaroSource == BaroSource::kBluetooth && baroIsFresh();
+}
+
+void varioExpireIfStale(uint32_t nowMs) {
+  expireStaleClimbRate(nowMs);
 }
 
 // ---------------------------------------------------------------------

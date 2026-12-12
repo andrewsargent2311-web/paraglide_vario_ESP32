@@ -20,3 +20,4 @@
 #include "settings.cpp"
 #include "IgcRecorder.cpp"
 #include "EngineNmea.cpp"
+#include "BleNmeaFeed.cpp"

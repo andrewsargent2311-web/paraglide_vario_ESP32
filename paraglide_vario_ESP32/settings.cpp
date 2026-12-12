@@ -91,6 +91,7 @@ bool airspaceInfoBarEnabled = true;
 
 // Persisted Paramotor-page preference. Off by default.
 bool paramotorShowEgt = false;
+bool varioUseBluetoothBaro = false;
 
 // Deliberately NOT persisted -- see the comment in settings.h. Always
 // starts true at boot.
@@ -301,6 +302,7 @@ void loadSettings() {
 
   airspaceInfoBarEnabled = prefs.getBool("aspInfoBar", airspaceInfoBarEnabled);
   paramotorShowEgt = prefs.getBool("pmShowEgt", paramotorShowEgt);
+  varioUseBluetoothBaro = prefs.getBool("varioBtBaro", varioUseBluetoothBaro);
   igcAutoStopEnabled = prefs.getBool("igcAutoStop", igcAutoStopEnabled);
 
   // airspaceAlertBarEnabled and flightRecorderEnabled are intentionally
@@ -355,6 +357,7 @@ void saveSettings() {
 
   prefs.putBool("aspInfoBar", airspaceInfoBarEnabled);
   prefs.putBool("pmShowEgt", paramotorShowEgt);
+  prefs.putBool("varioBtBaro", varioUseBluetoothBaro);
   prefs.putBool("igcAutoStop", igcAutoStopEnabled);
 
   // airspaceAlertBarEnabled and flightRecorderEnabled are intentionally

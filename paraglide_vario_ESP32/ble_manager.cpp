@@ -1,4 +1,5 @@
 #include "ble_manager.h"
+#include "BleNmeaFeed.h"
 #include "EngineNmea.h"
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -13,6 +14,26 @@
 // =====================================================
 static const char* NUS_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
 static const char* NUS_CHAR_TX_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";  // notify: peripheral -> us
+
+// =====================================================
+// BLUETOOTH GPS-VARIO PROTOCOL: the Stodeus UltraBip (and BlueBip) use the
+// HM-10 style serial service FFE0 with notify characteristic FFE1, and
+// stream NMEA text: $LK8EX1 at 10 Hz plus GGA/RMC at 1 Hz once it has a
+// fix. bleNmeaPump() hands GGA/RMC to the shared TinyGPSPlus and keeps the
+// newest $LK8EX1 pressure for the vario (BleNmeaFeed.h).
+// =====================================================
+static const char* HM10_SERVICE_UUID = "FFE0";
+static const char* HM10_CHAR_TX_UUID = "FFE1";
+
+struct SerialServiceUuids {
+  const char* service;
+  const char* notifyCharacteristic;
+};
+// Tried in order on connect; the first one the peripheral has is used.
+static const SerialServiceUuids kSerialServices[] = {
+  {NUS_SERVICE_UUID, NUS_CHAR_TX_UUID},    // engine meter (nRF52840)
+  {HM10_SERVICE_UUID, HM10_CHAR_TX_UUID},  // Stodeus UltraBip / BlueBip
+};
 
 // Seconds per scan burst while the Scan menu screen is open, and while
 // hunting for a remembered device -- NimBLEScan::start() below is given
@@ -72,6 +93,21 @@ static std::atomic<uint32_t> engineNotificationDrops(0U);
 static EngineNmeaLineAssembler engineLineAssembler;
 static EngineNmeaCounters engineNmeaCounters = {};
 
+// Bluetooth GPS-vario: the notify callback (BLE host task) copies the same
+// NMEA bytes into this FIFO; bleNmeaPump() drains it from loop() on Core 1,
+// the task that owns the TinyGPSPlus object and the vario. Sized for > 1 s of the UltraBip's
+// stream (~550 bytes/s), so a slow loop() pass never loses a fix.
+static constexpr size_t kGpsFifoCapacity = 1024U;
+static constexpr size_t kGpsPumpChunk = 256U;
+static constexpr TickType_t kGpsDataMutexTimeout = pdMS_TO_TICKS(5);
+static SemaphoreHandle_t gpsDataMutex = nullptr;
+static uint8_t gpsNmeaFifo[kGpsFifoCapacity];
+static size_t gpsNmeaHead = 0U;
+static size_t gpsNmeaCount = 0U;
+static std::atomic<uint32_t> gpsNotificationDrops(0U);
+static BleNmeaFeed bleNmeaFeed;  // used only from loop() (Core 1): bleNmeaPump(), bleBaro*()
+static std::atomic<bool> bleGpsInUseFlag(false);
+
 static unsigned long lastReconnectAttempt = 0;
 
 static void startScanBurst();
@@ -91,6 +127,8 @@ struct EngineDataBatch {
 };
 
 [[nodiscard]] static bool takeEngineData(EngineDataBatch& batch);
+static void pushGpsBytes(const uint8_t* data, size_t length);
+[[nodiscard]] static size_t takeGpsBytes(uint8_t* out, size_t capacity);
 
 // =====================================================
 // DECODED ENGINE TELEMETRY -- see ble_manager.h for field docs. Written
@@ -182,7 +220,7 @@ class VarioScanCallbacks : public NimBLEScanCallbacks {
         pendingConnectName[BLE_DEVICE_NAME_MAX_LEN - 1] = '\0';
         pendingConnectGeneration = connectGeneration.load();
         connectPending.store(true);
-        Serial.printf("[BLE] Found saved engine meter: %s (%s)\n",
+        Serial.printf("[BLE] Found saved device: %s (%s)\n",
                       name.length() ? name.c_str() : "unnamed", addr.c_str());
         NimBLEDevice::getScan()->stop();  // onScanComplete() does the actual connect once this settles
       }
@@ -193,14 +231,23 @@ static VarioScanCallbacks scanCallbacks;
 
 // =====================================================
 // NOTIFY CALLBACK: runs on the BLE stack task and only copies bytes into
-// the legacy slot or fixed NMEA FIFO under a bounded mutex wait.
+// the legacy slot, the fixed engine NMEA FIFO and the GPS FIFO, each under
+// a bounded mutex wait. Whichever consumer recognises a sentence uses it:
+// engine sentences (EMS/PEMBAT/PEMHRS) in bleManagerLoop(), GGA/RMC in
+// bleNmeaPump() (GGA/RMC and the UltraBip's $LK8EX1); anything else is ignored.
 // =====================================================
-static void engineNotifyCallback(NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
+static void serialNotifyCallback(NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
   (void)pChar;
   (void)isNotify;
   if (engineDataMutex == nullptr || pData == nullptr || length == 0U) {
     engineNotificationDrops.fetch_add(1U);
     return;
+  }
+  const bool isLegacyEnginePacket =
+      (length == ENGINE_PKT_LEN_LEGACY || length == ENGINE_PKT_LEN_WITH_BATTERY) &&
+      pData[0] == ENGINE_PKT_HEADER;
+  if (!isLegacyEnginePacket) {
+    pushGpsBytes(pData, length);
   }
   if (xSemaphoreTake(engineDataMutex, kEngineDataMutexTimeout) != pdTRUE) {
     engineNotificationDrops.fetch_add(1U);
@@ -208,8 +255,7 @@ static void engineNotifyCallback(NimBLERemoteCharacteristic* pChar, uint8_t* pDa
   }
 
   // TRANSITIONAL: remove once all engine meters run the NMEA firmware
-  if ((length == ENGINE_PKT_LEN_LEGACY || length == ENGINE_PKT_LEN_WITH_BATTERY) &&
-      pData[0] == ENGINE_PKT_HEADER) {
+  if (isLegacyEnginePacket) {
     memcpy(legacyEnginePacket, pData, length);
     legacyEnginePacketLen = length;
     legacyEnginePacketIsNew = true;
@@ -249,6 +295,7 @@ void loadBleSettings() {
   if (bleStateMutex == nullptr) bleStateMutex = xSemaphoreCreateMutex();
   if (engineDataMutex == nullptr) engineDataMutex = xSemaphoreCreateMutex();
   if (bleDeviceMutex == nullptr) bleDeviceMutex = xSemaphoreCreateMutex();
+  if (gpsDataMutex == nullptr) gpsDataMutex = xSemaphoreCreateMutex();
 
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, /*readOnly=*/true);
@@ -307,7 +354,7 @@ static void onScanComplete(const NimBLEScanResults& results, int reason) {
   if (bleEnabled && !bleConnected &&
       (bleRememberedAddress[0] != '\0' || bleRememberedName[0] != '\0') &&
       !scanWanted) {
-    Serial.println("[BLE] Saved engine meter not found in this scan; will retry");
+    Serial.println("[BLE] Saved device not found in this scan; will retry");
   }
 
   if (scanWanted) {
@@ -382,7 +429,7 @@ static bool rememberDevice(const char* address, const char* name, uint32_t gener
   prefs.end();
   if (addressBytes == 0) {
     xSemaphoreGive(bleDeviceMutex);
-    Serial.println("[BLE] Could not save engine-meter address");
+    Serial.println("[BLE] Could not save device address");
     return false;
   }
 
@@ -393,12 +440,31 @@ static bool rememberDevice(const char* address, const char* name, uint32_t gener
   bleRememberedName[BLE_DEVICE_NAME_MAX_LEN - 1] = '\0';
   xSemaphoreGive(bleDeviceMutex);
   if (name[0] != '\0' && nameBytes == 0) {
-    Serial.println("[BLE] Saved engine-meter address, but could not save its name");
+    Serial.println("[BLE] Saved device address, but could not save its name");
   }
   return true;
 }
 
-// Returns true if the connection AND the NUS TX subscription both succeeded.
+// Returns the notify characteristic of the first known NMEA serial service
+// (kSerialServices) the connected peripheral offers, or nullptr. The pointer
+// is owned by the NimBLE client and valid until it disconnects.
+static NimBLERemoteCharacteristic* findSerialNotifyCharacteristic(NimBLEClient* client) {
+  for (const SerialServiceUuids& uuids : kSerialServices) {
+    NimBLERemoteService* service = client->getService(uuids.service);
+    if (service == nullptr) continue;
+    NimBLERemoteCharacteristic* characteristic =
+        service->getCharacteristic(uuids.notifyCharacteristic);
+    if (characteristic != nullptr && characteristic->canNotify()) {
+      Serial.printf("[BLE] Using serial service %s\n", uuids.service);
+      return characteristic;
+    }
+    Serial.printf("[BLE] Service %s has no notifiable %s characteristic\n",
+                  uuids.service, uuids.notifyCharacteristic);
+  }
+  return nullptr;
+}
+
+// Returns true if the connection AND the serial notify subscription both succeeded.
 static bool tryConnect(NimBLEAddress address, const char* name, uint32_t generation) {
   bool expected = false;
   if (!connectInProgress.compare_exchange_strong(expected, true)) {
@@ -444,10 +510,10 @@ static bool tryConnect(NimBLEAddress address, const char* name, uint32_t generat
     return false;
   }
 
-  NimBLERemoteService* pService = pClient->getService(NUS_SERVICE_UUID);
-  if (pService == nullptr) {
-    Serial.println("[BLE] Connected, but the NUS service wasn't found -- check "
-                    "NUS_SERVICE_UUID in ble_manager.cpp against your nRF52840 firmware");
+  NimBLERemoteCharacteristic* pChar = findSerialNotifyCharacteristic(pClient);
+  if (pChar == nullptr) {
+    Serial.println("[BLE] Connected, but no NMEA serial service found (looked for "
+                    "Nordic UART and FFE0/FFE1) -- not an engine meter or UltraBip?");
     pClient->disconnect();
     return false;
   }
@@ -456,16 +522,8 @@ static bool tryConnect(NimBLEAddress address, const char* name, uint32_t generat
     pClient->disconnect();
     return false;
   }
-
-  NimBLERemoteCharacteristic* pChar = pService->getCharacteristic(NUS_CHAR_TX_UUID);
-  if (pChar == nullptr || !pChar->canNotify()) {
-    Serial.println("[BLE] NUS TX characteristic missing or doesn't support notify -- "
-                    "check NUS_CHAR_TX_UUID in ble_manager.cpp");
-    pClient->disconnect();
-    return false;
-  }
-  if (!pChar->subscribe(true, engineNotifyCallback)) {
-    Serial.println("[BLE] Failed to subscribe to engine data notifications");
+  if (!pChar->subscribe(true, serialNotifyCallback)) {
+    Serial.println("[BLE] Failed to subscribe to data notifications");
     pClient->disconnect();
     return false;
   }
@@ -476,7 +534,7 @@ static bool tryConnect(NimBLEAddress address, const char* name, uint32_t generat
   }
 
   if (!rememberDevice(address.toString().c_str(), name, generation)) {
-    Serial.println("[BLE] Connected, but could not save engine-meter settings");
+    Serial.println("[BLE] Connected, but could not save device settings");
     pClient->disconnect();
     return false;
   }
@@ -487,7 +545,7 @@ static bool tryConnect(NimBLEAddress address, const char* name, uint32_t generat
   }
   bleConnected = true;
   Serial.printf("[BLE] Negotiated MTU: %u\n", static_cast<unsigned>(pClient->getMTU()));
-  Serial.println("[BLE] Connected and subscribed to engine data");
+  Serial.println("[BLE] Connected and subscribed to data notifications");
   return true;
 }
 
@@ -588,7 +646,7 @@ void bleManagerLoop() {
     if (!bleEnabled || bleConnected ||
         (bleRememberedAddress[0] == '\0' && bleRememberedName[0] == '\0') ||
         pendingConnectGeneration != connectGeneration.load()) {
-      Serial.println("[BLE] Pending engine-meter reconnect cancelled");
+      Serial.println("[BLE] Pending reconnect cancelled");
     } else {
       NimBLEAddress addr(std::string(pendingConnectAddress), pendingConnectAddressType);
       tryConnect(addr, pendingConnectName, pendingConnectGeneration);
@@ -717,4 +775,81 @@ static void printEngineDebug() {
                 engineEgtFault ? 1 : 0, static_cast<unsigned>(engineBatteryPercent),
                 hoursBuf, engineDataValid ? 1 : 0,
                 static_cast<unsigned long>(rejected));
+}
+
+// =====================================================
+// BLUETOOTH GPS-VARIO FIFO -- see bleNmeaPump() in ble_manager.h.
+// =====================================================
+static void pushGpsBytes(const uint8_t* data, size_t length) {
+  if (gpsDataMutex == nullptr ||
+      xSemaphoreTake(gpsDataMutex, kGpsDataMutexTimeout) != pdTRUE) {
+    gpsNotificationDrops.fetch_add(1U);
+    return;
+  }
+  if (length <= kGpsFifoCapacity - gpsNmeaCount) {
+    size_t tail = (gpsNmeaHead + gpsNmeaCount) % kGpsFifoCapacity;
+    for (size_t i = 0U; i < length; ++i) {
+      gpsNmeaFifo[tail] = data[i];
+      tail = (tail + 1U) % kGpsFifoCapacity;
+    }
+    gpsNmeaCount += length;
+  } else {
+    gpsNotificationDrops.fetch_add(1U);
+  }
+  if (xSemaphoreGive(gpsDataMutex) != pdTRUE) {
+    gpsNotificationDrops.fetch_add(1U);
+  }
+}
+
+[[nodiscard]] static size_t takeGpsBytes(uint8_t* out, size_t capacity) {
+  if (gpsDataMutex == nullptr ||
+      xSemaphoreTake(gpsDataMutex, kGpsDataMutexTimeout) != pdTRUE) {
+    return 0U;
+  }
+  const size_t count = gpsNmeaCount < capacity ? gpsNmeaCount : capacity;
+  for (size_t i = 0U; i < count; ++i) {
+    out[i] = gpsNmeaFifo[gpsNmeaHead];
+    gpsNmeaHead = (gpsNmeaHead + 1U) % kGpsFifoCapacity;
+  }
+  gpsNmeaCount -= count;
+  if (xSemaphoreGive(gpsDataMutex) != pdTRUE) {
+    gpsNotificationDrops.fetch_add(1U);
+  }
+  return count;
+}
+
+bool bleNmeaPump(TinyGPSPlus& gps) {
+  uint8_t chunk[kGpsPumpChunk];
+  // Bounded: the FIFO never holds more than kGpsFifoCapacity bytes.
+  for (size_t pass = 0U; pass < kGpsFifoCapacity / kGpsPumpChunk; ++pass) {
+    const size_t count = takeGpsBytes(chunk, sizeof(chunk));
+    if (count == 0U) break;
+    bleNmeaFeed.feed(chunk, count, gps, millis());
+  }
+
+  const bool active = bleNmeaFeed.gpsActive(millis());
+  if (bleGpsInUseFlag.exchange(active) != active) {
+    if (active) {
+      Serial.printf("[GPS] Using Bluetooth GPS (%s) instead of the internal receiver\n",
+                    bleRememberedName[0] != '\0' ? bleRememberedName : bleRememberedAddress);
+    } else {
+      Serial.printf("[GPS] Bluetooth GPS fixes stopped -- back to the internal receiver "
+                    "(%lu fix sentences, %lu dropped notifications)\n",
+                    static_cast<unsigned long>(bleNmeaFeed.gpsFixSentenceCount()),
+                    static_cast<unsigned long>(gpsNotificationDrops.load()));
+    }
+  }
+  return active;
+}
+
+bool bleGpsInUse() {
+  return bleGpsInUseFlag.load();
+}
+
+bool bleBaroFresh() {
+  return bleNmeaFeed.baroFresh(millis());
+}
+
+bool bleBaroTakeSample(float& pressure_hPa, uint32_t& sample_ms) {
+  return bleNmeaFeed.takeBaroSample(pressure_hPa, sample_ms);
 }

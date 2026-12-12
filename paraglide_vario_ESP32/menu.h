@@ -72,7 +72,10 @@ extern uint8_t activePageIndex;
 //   |     |     |-- SCAN        (live-updating list of nearby BLE
 //   |     |     |                devices -- select one to connect; this
 //   |     |     |                board is BLE-only, no Classic BT)
-//   |     |     `-- (Forget Device -- only actionable once one's saved)
+//   |     |     |-- (Forget Device -- only actionable once one's saved)
+//   |     |     `-- (Vario: Internal/Bluetooth, cycled in place -- the
+//   |     |          vario's preferred pressure source, see
+//   |     |          varioUseBluetoothBaro in settings.h)
 //   |     `-- FANET            (On/Off, cycled in place -- actually
 //   |                            sleeps/wakes the SX1262, not just the
 //   |                            software stack; see setFanetEnabled())

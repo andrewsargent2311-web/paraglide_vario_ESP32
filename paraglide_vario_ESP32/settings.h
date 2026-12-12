@@ -245,6 +245,13 @@ extern bool airspaceInfoBarEnabled;
 // because not every engine meter has an EGT probe.
 extern bool paramotorShowEgt;
 
+// Vario source: false = internal BMP580, true = the connected Bluetooth
+// GPS-vario's pressure (Stodeus UltraBip, $LK8EX1). Either way the other
+// sensor takes over automatically while the chosen one delivers nothing
+// (Bluetooth out of range, BMP580 failing) -- see loop() step 3. Toggled
+// from Connections > Bluetooth. Persisted; default internal.
+extern bool varioUseBluetoothBaro;
+
 // Turns the IGC flight recorder on/off -- see setFlightRecorderEnabled()
 // (main .ino), applied immediately on change via Flight Recordings >
 // Recording in menu.cpp. Deliberately NOT persisted -- like

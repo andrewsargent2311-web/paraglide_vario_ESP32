@@ -54,6 +54,7 @@
 #include "IgcRecorder.h"
 #include "FlightLog.h"
 #include "BackgroundTask.h"
+#include "ble_manager.h"
 
 static TaskHandle_t audioTaskHandle = nullptr;
 
@@ -501,6 +502,37 @@ void setup() {
     playFeedbackTone(300.0f, 700);
   }
 }
+// Step 3 of loop(): one vario sample from the source the pilot picked
+// (varioUseBluetoothBaro), falling back to the other while the chosen one
+// delivers nothing -- Bluetooth out of range, or the BMP580 failing/absent.
+// Runs after bleNmeaPump(), which collects the Bluetooth samples.
+static void updateBaroSources(uint32_t now) {
+  float bluetoothPressureHpa = 0.0f;
+  uint32_t bluetoothSampleMs = 0U;
+  const bool bluetoothSample = bleBaroTakeSample(bluetoothPressureHpa, bluetoothSampleMs);
+  bool processed = false;
+
+  if (varioUseBluetoothBaro && bleBaroFresh()) {
+    if (bluetoothSample) {
+      updateVarioFromPressure(bluetoothPressureHpa, bluetoothSampleMs);
+      processed = true;
+    }
+  } else {
+    if (bmpOK && now - lastBaroSample >= BARO_SAMPLE_MS) {
+      lastBaroSample = now;
+      updateVario();
+      processed = true;
+    }
+    if (bluetoothSample && !internalBaroFresh()) {
+      updateVarioFromPressure(bluetoothPressureHpa, bluetoothSampleMs);
+      processed = true;
+    }
+  }
+  if (!processed) {
+    varioExpireIfStale(now);  // no source at all: don't leave a climb rate frozen
+  }
+}
+
 void loop() {
   static uint32_t maxDrawMs = 0;
   static uint32_t maxIgcMs = 0;
@@ -531,10 +563,16 @@ void loop() {
     wasFresh = baroFresh;
   }
   // ---------------------------------------------------------
-  // 1. GPS - drain serial continuously
+  // 1. GPS - drain serial continuously. A Bluetooth GPS (UltraBip) with
+  //    a fix takes priority; the wired receiver's bytes are then still
+  //    read (so its UART buffer can't overflow) but discarded.
   // ---------------------------------------------------------
+  const bool bluetoothGpsActive = bleNmeaPump(gps);
   while (Serial1.available() > 0) {
-    gps.encode(Serial1.read());
+    const int gpsByte = Serial1.read();
+    if (!bluetoothGpsActive && gpsByte >= 0) {
+      gps.encode(static_cast<char>(gpsByte));
+    }
   }
   updateWindEstimator();
   // ---------------------------------------------------------
@@ -579,10 +617,7 @@ void loop() {
   // ---------------------------------------------------------
   // 3. Flight instrumentation / high priority
   // ---------------------------------------------------------
-  if (bmpOK && now - lastBaroSample >= BARO_SAMPLE_MS) {
-    lastBaroSample = now;
-    updateVario();
-  }
+  updateBaroSources(now);
   // ---------------------------------------------------------
   // 3.5 FANET -- feed current position/state, then let the stack handle
   //     its own RX polling and beacon schedule. update() is cheap (an

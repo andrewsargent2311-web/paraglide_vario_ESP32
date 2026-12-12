@@ -134,6 +134,7 @@ extern AirspaceResult nearestAirspaceInfo;
 extern volatile bool airspaceInfoResultValid;
 
 extern bool bmpOK;
+bool baroAvailable();  // Vario.h -- BMP580 present, or Bluetooth baro delivering
 extern float currentTempC;
 extern float cloudBaseAboveM;  // metres from you up to estimated cloud base, NAN if unknown
 

@@ -10,6 +10,9 @@ extern bool bmpOK;
 bool initBaro();
 bool baroIsFresh();
 bool baroAltitudeTrusted();
+// A baro is present: the BMP580 initialised, or another source (Bluetooth)
+// is delivering. Use instead of bmpOK to decide whether to show baro data.
+bool baroAvailable();
 // BMP58x breakouts use either 0x47 (default) or 0x46 (SDO/address jumper).
 // Probe both: the barometer is an external flight sensor, not onboard.
 constexpr uint8_t BMP5XX_DEFAULT_I2C_ADDR = 0x47;
@@ -197,9 +200,31 @@ extern float currentClimbRateAvgMS;  // DISPLAY_CLIMB_AVG_MS average -- screen, 
 extern float currentQNH;
 extern bool qnhCalibrated;
 extern bool qnhIsFallback;
-extern float currentPressureHpa;   // latest BMP580 pressure, hPa
+extern float currentPressureHpa;   // latest baro pressure (BMP580 or Bluetooth), hPa
 
+// =====================================================
+// BARO SOURCES
+// =====================================================
+// The vario normally runs on the internal BMP580. A Bluetooth GPS-vario
+// (Stodeus UltraBip, $LK8EX1 pressure) can be used instead -- see
+// varioUseBluetoothBaro in settings.h; loop() picks the source per sample.
+// Both go through the same QNH / outlier gate / Kalman path. A change of
+// source restarts the climb-rate estimators (the two sensors never read
+// exactly the same pressure) and keeps the displayed altitude continuous.
+enum class BaroSource : uint8_t { kInternal, kBluetooth };
+
+// Reads the BMP580 once and processes the sample.
 void updateVario();
+// Processes one Bluetooth pressure sample (hPa), stamped when it arrived.
+void updateVarioFromPressure(float pressureHpa, uint32_t sampleMs);
+// The BMP580 delivered a sample within VARIO_STALE_TIMEOUT_MS.
+bool internalBaroFresh();
+// The vario is currently running on Bluetooth pressure.
+bool varioUsingBluetoothBaro();
+// Zeroes a climb rate that no source has refreshed for
+// VARIO_STALE_TIMEOUT_MS. Call when no sample was processed this pass.
+void varioExpireIfStale(uint32_t nowMs);
+
 float computeClimbRateLeastSquares();
 
 // Push one fast climb-rate sample and refresh currentClimbRateAvgMS (mean of

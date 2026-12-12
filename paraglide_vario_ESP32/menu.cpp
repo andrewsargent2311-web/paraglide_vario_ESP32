@@ -6,6 +6,7 @@
 #include "FlightLog.h"
 #include "FanetMessaging.h"
 #include "ble_manager.h"
+#include "Vario.h"  // varioUsingBluetoothBaro()
 #include "VoiceAlert.h"
 #include "secrets.h"
 #include <FS.h>
@@ -326,7 +327,7 @@ static uint8_t getMenuItemCount(MenuScreen screen) {
       return 1 + wifiListedCount() + 1 + (wifiDeviceSavedCount() > 0 ? 1 : 0);
     case MENU_SCREEN_WIFI_SETUP: return 1;  // Cancel/Done; the rest is drawWifiSetupScreen()
     case MENU_SCREEN_WIFI_FORGET: return wifiDeviceSavedCount() > 0 ? wifiDeviceSavedCount() : 1;
-    case MENU_SCREEN_BLUETOOTH: return 3;
+    case MENU_SCREEN_BLUETOOTH: return 4;
     case MENU_SCREEN_BLUETOOTH_SCAN: return bleScanResultCount() > 0 ? bleScanResultCount() : 1;
     case MENU_SCREEN_MAP: return mapFileCount > 0 ? mapFileCount : 1;
     case MENU_SCREEN_ADSB_SETTINGS: return 12;
@@ -536,11 +537,25 @@ static void getMenuItemLabel(MenuScreen screen, uint8_t index, char* buf, size_t
         case 2:
           if (bleRememberedAddress[0] != '\0') {
             const char* label = (bleRememberedName[0] != '\0') ? bleRememberedName : bleRememberedAddress;
-            snprintf(buf, buflen, "Forget: %s%s", label, bleConnected ? " (connected)" : "");
+            // "(GPS)" = connected AND its GPS fixes are in use instead of the
+            // internal receiver (Bluetooth GPS-vario, see BleNmeaFeed.h).
+            const char* state = bleGpsInUse() ? " (GPS)" : (bleConnected ? " (connected)" : "");
+            snprintf(buf, buflen, "Forget: %s%s", label, state);
           } else {
             snprintf(buf, buflen, "No Device Saved");
           }
           break;
+        case 3: {
+          // Preferred vario source (varioUseBluetoothBaro); the suffix
+          // shows when the other sensor is standing in for it.
+          const bool usingBluetooth = varioUsingBluetoothBaro();
+          const char* state = "";
+          if (varioUseBluetoothBaro && !usingBluetooth) state = " (no data)";
+          if (!varioUseBluetoothBaro && usingBluetooth) state = " (using BT)";
+          snprintf(buf, buflen, "Vario: %s%s",
+                   varioUseBluetoothBaro ? "Bluetooth" : "Internal", state);
+          break;
+        }
       }
       break;
     case MENU_SCREEN_BLUETOOTH_SCAN:
@@ -923,6 +938,13 @@ static void selectMenuItem(MenuScreen screen, uint8_t index) {
             playFeedbackTone(300.0f, 60);
           }
           displayDirty = true;
+          return;
+        case 3:
+          // Cycles in place; loop() switches source on the next sample.
+          varioUseBluetoothBaro = !varioUseBluetoothBaro;
+          saveSettings();
+          displayDirty = true;
+          playFeedbackTone(600.0f, 50);
           return;
       }
       return;
