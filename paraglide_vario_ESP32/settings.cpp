@@ -110,6 +110,7 @@ uint8_t weatherStationsShown = 4;
 
 // Default matches the app's original (WiFi/Zephyr-only) behaviour.
 WeatherSource weatherSource = WEATHER_SOURCE_ZEPHYR;
+GpsSourceMode gpsSourceMode = GPS_SOURCE_AUTO;
 
 bool buzzerMuted = false;
 
@@ -209,6 +210,10 @@ static void sanitizeLoadedSettings() {
     weatherSource = WEATHER_SOURCE_ZEPHYR;
     reject("wxSource");
   }
+  if ((uint8_t)gpsSourceMode >= (uint8_t)GPS_SOURCE_COUNT) {
+    gpsSourceMode = GPS_SOURCE_AUTO;
+    reject("gpsSourceMode");
+  }
   if (mainPageSelection > 1) {
     mainPageSelection = 0;
     reject("mainPage");
@@ -258,6 +263,7 @@ void loadSettings() {
   weatherPollIntervalMs = prefs.getUInt("wxPoll", weatherPollIntervalMs);
   weatherStationsShown = prefs.getUChar("wxStations", weatherStationsShown);
   weatherSource = (WeatherSource)prefs.getUChar("wxSource", (uint8_t)weatherSource);
+  gpsSourceMode = (GpsSourceMode)prefs.getUChar("gpsSrc", (uint8_t)gpsSourceMode);
 
   String dem = prefs.getString("demFile", selectedDemFile);
   strncpy(selectedDemFile, dem.c_str(), DEM_FILENAME_MAX_LEN - 1);
@@ -338,6 +344,7 @@ void saveSettings() {
   prefs.putUInt("wxPoll", weatherPollIntervalMs);
   prefs.putUChar("wxStations", weatherStationsShown);
   prefs.putUChar("wxSource", (uint8_t)weatherSource);
+  prefs.putUChar("gpsSrc", (uint8_t)gpsSourceMode);
 
   prefs.putString("demFile", selectedDemFile);
   if (prefs.putString("voiceProf", voiceProfile) == 0) {

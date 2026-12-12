@@ -40,6 +40,7 @@
 #include "Utils.h"
 #include "CrossCoreState.h"
 #include "Gps.h"
+#include "ble_manager.h"
 #include "SdCard.h"
 #include "Display.h"
 #include "AirspaceProximity.h"
@@ -58,11 +59,11 @@
 static TaskHandle_t audioTaskHandle = nullptr;
 
 // =====================================================
-// WIFI (feeds Weather + ADS-B pages) + BLUETOOTH (engine meter)
+// WIFI (feeds Weather + ADS-B pages) + BLUETOOTH (engine meter, BLE GPS)
 // Connection details (saved networks, remembered BLE device) live in
 // secrets.h / wifi_manager.cpp / ble_manager.cpp, and are picked/managed
-// from the Connections menu -- see menu.cpp. wifiConnected/bleConnected
-// are declared in wifi_manager.h/ble_manager.h respectively.
+// from the Connections menu -- see menu.cpp. wifiConnected is declared in
+// wifi_manager.h; per-device BLE state (bleIsConnected()) in ble_manager.h.
 // =====================================================
 
 // =====================================================
@@ -71,7 +72,7 @@ static TaskHandle_t audioTaskHandle = nullptr;
 #define I2C_SDA 13
 #define I2C_SCL 14
 
-// wifiConnected (wifi_manager.h) and bleConnected/bleEnabled
+// wifiConnected (wifi_manager.h) and bleIsConnected()/bleEnabled
 // (ble_manager.h) are the real connectivity state now -- see the
 // Connections menu (menu.cpp) for where they're set.
 
@@ -501,6 +502,37 @@ void setup() {
     playFeedbackTone(300.0f, 700);
   }
 }
+// Feeds `gps` from whichever receiver selectGpsSource() picks (menu:
+// Connections > Bluetooth > GPS Source). Both streams are always drained,
+// so the inactive one never backs up, and the BLE stream always feeds
+// bleGps so Auto can tell when the BLE GPS has a fresh fix.
+static void drainGpsSources() {
+  const GpsActiveSource source =
+    selectGpsSource(gpsSourceMode, gpsFixIsFresh(bleGps, kBleGpsFixMaxAgeMs));
+  if (source != gpsActiveSource()) {
+    Serial.printf("[GPS] Source: %s\n", source == GpsActiveSource::Ble ? "BLE" : "internal");
+    setGpsActiveSource(source);
+  }
+
+  constexpr size_t kBleChunkBytes = 128U;
+  constexpr uint8_t kMaxBleChunks = 10U;  // more than the BLE GPS FIFO holds; bounds the loop
+  uint8_t chunk[kBleChunkBytes];
+  for (uint8_t i = 0U; i < kMaxBleChunks; ++i) {
+    const size_t count = bleGpsTakeBytes(chunk, sizeof(chunk));
+    if (count == 0U) break;
+    for (size_t j = 0U; j < count; ++j) {
+      const char c = static_cast<char>(chunk[j]);
+      bleGps.encode(c);
+      if (source == GpsActiveSource::Ble) gps.encode(c);
+    }
+  }
+
+  while (Serial1.available() > 0) {
+    const char c = static_cast<char>(Serial1.read());
+    if (source == GpsActiveSource::Internal) gps.encode(c);
+  }
+}
+
 void loop() {
   static uint32_t maxDrawMs = 0;
   static uint32_t maxIgcMs = 0;
@@ -531,11 +563,9 @@ void loop() {
     wasFresh = baroFresh;
   }
   // ---------------------------------------------------------
-  // 1. GPS - drain serial continuously
+  // 1. GPS - drain the internal UART and the BLE GPS continuously
   // ---------------------------------------------------------
-  while (Serial1.available() > 0) {
-    gps.encode(Serial1.read());
-  }
+  drainGpsSources();
   updateWindEstimator();
   // ---------------------------------------------------------
   // 2. GPS clock synchronisation - once per boot

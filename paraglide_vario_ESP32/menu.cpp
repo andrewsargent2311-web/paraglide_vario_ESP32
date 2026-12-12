@@ -7,6 +7,7 @@
 #include "FanetMessaging.h"
 #include "ble_manager.h"
 #include "VoiceAlert.h"
+#include "Gps.h"
 #include "secrets.h"
 #include <FS.h>
 #include <SD_MMC.h>
@@ -44,6 +45,10 @@ static MenuScreen currentMenuScreen() {
 
 static void scanMapFiles();  // forward declaration, defined below
 
+// Which Bluetooth slot the Pair screen being opened pairs into -- set by
+// the Bluetooth screen right before it pushes MENU_SCREEN_BLUETOOTH_SCAN.
+static BleDeviceRole menuPairRole = BleDeviceRole::Engine;
+
 static void pushMenuScreen(MenuScreen screen) {
   if (menuStackDepth < MENU_MAX_DEPTH) {
     menuStack[menuStackDepth++] = screen;
@@ -54,7 +59,7 @@ static void pushMenuScreen(MenuScreen screen) {
     scanMapFiles();
   }
   if (screen == MENU_SCREEN_BLUETOOTH_SCAN) {
-    bleStartScan();
+    bleStartScan(menuPairRole);
   }
 }
 
@@ -326,7 +331,7 @@ static uint8_t getMenuItemCount(MenuScreen screen) {
       return 1 + wifiListedCount() + 1 + (wifiDeviceSavedCount() > 0 ? 1 : 0);
     case MENU_SCREEN_WIFI_SETUP: return 1;  // Cancel/Done; the rest is drawWifiSetupScreen()
     case MENU_SCREEN_WIFI_FORGET: return wifiDeviceSavedCount() > 0 ? wifiDeviceSavedCount() : 1;
-    case MENU_SCREEN_BLUETOOTH: return 3;
+    case MENU_SCREEN_BLUETOOTH: return 6;
     case MENU_SCREEN_BLUETOOTH_SCAN: return bleScanResultCount() > 0 ? bleScanResultCount() : 1;
     case MENU_SCREEN_MAP: return mapFileCount > 0 ? mapFileCount : 1;
     case MENU_SCREEN_ADSB_SETTINGS: return 12;
@@ -366,7 +371,8 @@ static const char* getMenuTitle(MenuScreen screen) {
     case MENU_SCREEN_WIFI_SETUP: return "ADD NETWORK";
     case MENU_SCREEN_WIFI_FORGET: return "FORGET NETWORK";
     case MENU_SCREEN_BLUETOOTH: return "BLUETOOTH";
-    case MENU_SCREEN_BLUETOOTH_SCAN: return "SCAN DEVICES";
+    case MENU_SCREEN_BLUETOOTH_SCAN:
+      return bleScanRole() == BleDeviceRole::Gps ? "PAIR GPS" : "PAIR ENGINE METER";
     case MENU_SCREEN_MAP: return "MAP";
     case MENU_SCREEN_ADSB_SETTINGS: return "ADSB SETTINGS";
     case MENU_SCREEN_ADSB_RADIUS: return "ALERT RADIUS";
@@ -382,6 +388,36 @@ static const char* getMenuTitle(MenuScreen screen) {
     case MENU_SCREEN_FLIGHTS: return "FLIGHTS";
     case MENU_SCREEN_EXPORT_FILES: return "EXPORT FILES";
     default: return "MENU";
+  }
+}
+
+// "Forget Engine: <device> *" (* = connected) or "Engine: none".
+static void bluetoothSlotLabel(BleDeviceRole role, const char* slotName, char* buf, size_t buflen) {
+  char device[BLE_DEVICE_NAME_MAX_LEN];
+  bleRememberedLabel(role, device, sizeof(device));
+  if (device[0] == '\0') {
+    snprintf(buf, buflen, "%s: none", slotName);
+    return;
+  }
+  constexpr size_t kMaxDeviceChars = 11U;  // row stays as long as the scan rows (~28 chars)
+  device[kMaxDeviceChars] = '\0';
+  snprintf(buf, buflen, "Forget %s: %s%s", slotName, device, bleIsConnected(role) ? " *" : "");
+}
+
+// "GPS Source: Auto (BLE)" -- Auto also shows which receiver is in use.
+static void gpsSourceLabel(char* buf, size_t buflen) {
+  switch (gpsSourceMode) {
+    case GPS_SOURCE_INTERNAL:
+      snprintf(buf, buflen, "GPS Source: Internal");
+      break;
+    case GPS_SOURCE_BLE:
+      snprintf(buf, buflen, "GPS Source: BLE");
+      break;
+    case GPS_SOURCE_AUTO:
+    default:
+      snprintf(buf, buflen, "GPS Source: Auto (%s)",
+               gpsActiveSource() == GpsActiveSource::Ble ? "BLE" : "Int");
+      break;
   }
 }
 
@@ -531,15 +567,19 @@ static void getMenuItemLabel(MenuScreen screen, uint8_t index, char* buf, size_t
           snprintf(buf, buflen, "Bluetooth: %s", bleEnabled ? "On" : "Off");
           break;
         case 1:
-          snprintf(buf, buflen, "Scan for Devices");
+          snprintf(buf, buflen, "Pair Engine Meter");
           break;
         case 2:
-          if (bleRememberedAddress[0] != '\0') {
-            const char* label = (bleRememberedName[0] != '\0') ? bleRememberedName : bleRememberedAddress;
-            snprintf(buf, buflen, "Forget: %s%s", label, bleConnected ? " (connected)" : "");
-          } else {
-            snprintf(buf, buflen, "No Device Saved");
-          }
+          snprintf(buf, buflen, "Pair GPS");
+          break;
+        case 3:
+          bluetoothSlotLabel(BleDeviceRole::Engine, "Engine", buf, buflen);
+          break;
+        case 4:
+          bluetoothSlotLabel(BleDeviceRole::Gps, "GPS", buf, buflen);
+          break;
+        case 5:
+          gpsSourceLabel(buf, buflen);
           break;
       }
       break;
@@ -551,8 +591,8 @@ static void getMenuItemLabel(MenuScreen screen, uint8_t index, char* buf, size_t
       } else {
         BleScanResult r = bleScanResultAt(index);
         const char* label = (r.name[0] != '\0') ? r.name : r.address;
-        bool isConnectedRow = bleConnected && bleRememberedAddress[0] != '\0'
-                               && strcasecmp(r.address, bleRememberedAddress) == 0;
+        const BleDeviceRole role = bleScanRole();
+        const bool isConnectedRow = bleIsConnected(role) && bleIsRememberedAddress(role, r.address);
         char shortLabel[20];
         strncpy(shortLabel, label, sizeof(shortLabel) - 1);
         shortLabel[sizeof(shortLabel) - 1] = '\0';
@@ -905,24 +945,38 @@ static void selectMenuItem(MenuScreen screen, uint8_t index) {
       switch (index) {
         case 0:
           // Cycles in place, like the ADS-B toggles -- stays on this
-          // screen so the pilot can immediately hit "Scan for Devices"
-          // right after turning it on.
+          // screen so the pilot can immediately pair a device right
+          // after turning it on.
           bleSetEnabled(!bleEnabled);
           displayDirty = true;
           playFeedbackTone(600.0f, 50);
           return;
         case 1:
+        case 2:
+          menuPairRole = (index == 1) ? BleDeviceRole::Engine : BleDeviceRole::Gps;
           pushMenuScreen(MENU_SCREEN_BLUETOOTH_SCAN);
           playFeedbackTone(900.0f, 80);
           return;
-        case 2:
-          if (bleRememberedAddress[0] != '\0') {
-            bleForgetDevice();
+        case 3:
+        case 4: {
+          const BleDeviceRole role = (index == 3) ? BleDeviceRole::Engine : BleDeviceRole::Gps;
+          if (bleHasRememberedDevice(role)) {
+            bleForgetDevice(role);
             playFeedbackTone(600.0f, 50);
           } else {
             playFeedbackTone(300.0f, 60);
           }
           displayDirty = true;
+          return;
+        }
+        case 5:
+          // Cycles Auto -> Internal -> BLE in place. Persisted -- see
+          // gpsSourceMode in settings.h; loop() applies it on its next pass.
+          gpsSourceMode = static_cast<GpsSourceMode>(
+              (static_cast<uint8_t>(gpsSourceMode) + 1U) % static_cast<uint8_t>(GPS_SOURCE_COUNT));
+          saveSettings();
+          displayDirty = true;
+          playFeedbackTone(600.0f, 50);
           return;
       }
       return;

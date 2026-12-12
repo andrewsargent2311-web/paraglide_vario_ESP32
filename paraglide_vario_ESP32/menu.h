@@ -69,10 +69,16 @@ extern uint8_t activePageIndex;
 //   |     |                      only listed once at least one exists)
 //   |     |-- BLUETOOTH
 //   |     |     |-- (On/Off toggle, cycled in place)
-//   |     |     |-- SCAN        (live-updating list of nearby BLE
-//   |     |     |                devices -- select one to connect; this
-//   |     |     |                board is BLE-only, no Classic BT)
-//   |     |     `-- (Forget Device -- only actionable once one's saved)
+//   |     |     |-- SCAN        ("Pair Engine Meter" / "Pair GPS" -- the
+//   |     |     |                same live-updating list of nearby BLE
+//   |     |     |                devices; the one selected is connected
+//   |     |     |                and remembered in that slot. Both slots
+//   |     |     |                can be connected at once. This board is
+//   |     |     |                BLE-only, no Classic BT)
+//   |     |     |-- (Forget Engine / Forget GPS -- one row per slot, only
+//   |     |     |    actionable once that slot has a saved device)
+//   |     |     `-- (GPS Source: Auto/Internal/BLE, cycled in place --
+//   |     |          persisted; see gpsSourceMode in settings.h)
 //   |     `-- FANET            (On/Off, cycled in place -- actually
 //   |                            sleeps/wakes the SX1262, not just the
 //   |                            software stack; see setFanetEnabled())

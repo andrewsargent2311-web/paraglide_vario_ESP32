@@ -304,6 +304,18 @@ enum WeatherSource { WEATHER_SOURCE_ZEPHYR = 0,
 
 extern WeatherSource weatherSource;
 
+// Which receiver feeds the shared `gps` object (see selectGpsSource() in
+// Gps.h): the built-in LC76G, a BLE GPS paired in the Bluetooth GPS slot
+// (e.g. a Stodeus UltraBip), or Auto -- the BLE GPS while it has a fresh
+// fix, the internal receiver otherwise. Persisted; Auto by default, which
+// behaves exactly like the internal-only firmware when no BLE GPS is paired.
+enum GpsSourceMode { GPS_SOURCE_AUTO = 0,
+                     GPS_SOURCE_INTERNAL,
+                     GPS_SOURCE_BLE,
+                     GPS_SOURCE_COUNT };
+
+extern GpsSourceMode gpsSourceMode;
+
 // Wind speed, gust, and estimated airspeed readouts (Weather page and the
 // Paraglider page's WIND/AIRSPEED box) are converted with the same
 // speedKphToDisplay()/speedUnitLabel() used for GPS ground speed above,

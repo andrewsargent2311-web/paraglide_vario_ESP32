@@ -47,6 +47,7 @@ A DIY flight computer for paragliding and paramotoring that costs about **$60 US
 - **FANET:** sends and receives FANET radio messages, with preset messages you can broadcast
 - **IGC flight logging** to the SD card, downloadable over WiFi
 - **Optional:** connects by Bluetooth to a separate engine meter (RPM, cylinder temperature, optional exhaust temperature and engine hours) for paramotor use
+- **Optional:** connects by Bluetooth to an external GPS (Stodeus UltraBip), at the same time as the engine meter
 
 **One button** controls everything (see [How to use it](#how-to-use-it)).
 
@@ -293,7 +294,7 @@ The unit has **one button**:
 
 - **Main Page:** choose Paraglider or Paramotor as the first page
 - **Config:** time zone, units (altitude / speed), main volume, vario beep (climb and sink volume), lift threshold (climb beeps start above this: 0.0–1.0 m/s in 0.1 steps, default 0.1), screen orientation, **EGT Display** (off by default, shows optional exhaust temperature above or beside CHT on the Paramotor page)
-- **Connections:** WiFi on/off, network choice, **Add Network** and **Forget Network** (see below), Bluetooth (engine meter), FANET on/off
+- **Connections:** WiFi on/off, network choice, **Add Network** and **Forget Network** (see below), Bluetooth (engine meter, external GPS, GPS source), FANET on/off
 - **FANET Messaging:** messaging on/off, and the preset messages you can broadcast
 - **Map:** choose which terrain map to use
 - **ADS-B settings:** alert radius and vertical threshold, auto-jump to the ADS-B page, **Alarm Sound** (Off / Alarm / Voice), **Alert Volume**, range rings, airspace bars, **Voice** profile, **Ground Traffic** and **Labels** (see [The traffic page](#the-traffic-page))
@@ -459,6 +460,17 @@ The estimate needs no extra parts or libraries. It uses the sensors already on t
 The [`Engine_meter/`](Engine_meter/) folder contains a separate project (nRF52840-based) that measures RPM, cylinder head temperature (CHT), optional exhaust gas temperature (EGT), meter battery and engine running hours. It sends them to the flight computer over Bluetooth. It is not needed for paragliding.
 
 The Paramotor page shows CHT and optional EGT; enable EGT in **Config → EGT Display**. Engine hours are shown beside the meter battery readout in the RPM box as `HRS x.x` and `BAT xx%`. The battery readout is not shown in the CHT/EGT box. Engine hours require meter firmware built with `SEND_PEMHRS` set to `1`; they are sent every 10 seconds and can take up to 10 seconds to appear after connecting.
+
+### Bluetooth devices: engine meter and external GPS
+The flight computer can be connected to two Bluetooth devices at once: an engine meter and an external GPS. Both are set up in **Connections → Bluetooth**:
+
+| Item | What it does |
+|------|--------------|
+| **Pair Engine Meter** / **Pair GPS** | Scans for nearby devices. Hold to select one; it is connected and remembered in that slot, and reconnected automatically after a restart. |
+| **Forget Engine** / **Forget GPS** | Disconnects and forgets the device in that slot. A `*` means it is connected now. |
+| **GPS Source** | **Auto** (default) uses the external GPS while it has a fix and the built-in GPS otherwise; the brackets show which one is in use. **Internal** and **BLE** always use one source. |
+
+The external GPS must send NMEA over Bluetooth Low Energy (Nordic UART Service), as the Stodeus UltraBip does. Classic-Bluetooth GPS receivers cannot be used: the ESP32-S3 has Bluetooth Low Energy only. The UltraBip sends a position once per second, only once it has a GPS fix. It turns its Bluetooth off if nothing connects within 5 minutes of switching it on, so switch the flight computer on first. It can probably only be connected to one device at a time, so disconnect it from phone apps such as XCTrack.
 
 ---
 
