@@ -47,10 +47,6 @@ static NimBLEClient* pClient = nullptr;
 // survive past the burst has to be copied out into plain fields while
 // still inside onResult()).
 static std::atomic<bool> connectPending(false);
-// Set by onScanComplete() once the scan that found the saved device has
-// fully stopped. bleManagerLoop() then does the (blocking) connect on its
-// own task -- never on the NimBLE host task, which would deadlock.
-static std::atomic<bool> connectScanDone(false);
 static char pendingConnectAddress[18] = "";
 static uint8_t pendingConnectAddressType = 0;
 static char pendingConnectName[BLE_DEVICE_NAME_MAX_LEN] = "";
@@ -184,7 +180,9 @@ class VarioScanCallbacks : public NimBLEScanCallbacks {
         connectPending.store(true);
         Serial.printf("[BLE] Found saved engine meter: %s (%s)\n",
                       name.length() ? name.c_str() : "unnamed", addr.c_str());
-        NimBLEDevice::getScan()->stop();  // onScanComplete() does the actual connect once this settles
+        // stop() does NOT call onScanEnd(), so bleManagerLoop() checks
+        // isScanning() itself and does the (blocking) connect on its own task.
+        NimBLEDevice::getScan()->stop();
       }
     }
   }
@@ -300,8 +298,7 @@ static void onScanComplete(const NimBLEScanResults& results, int reason) {
   NimBLEDevice::getScan()->clearResults();  // free the stack's own cache -- we keep our own list in scanResults[]
 
   if (connectPending.load()) {
-    connectScanDone.store(true);  // bleManagerLoop() performs the connect
-    return;  // don't immediately restart scanning right after a match
+    return;  // bleManagerLoop() performs the connect; don't restart scanning
   }
 
   if (bleEnabled && !bleConnected &&
@@ -497,7 +494,6 @@ bool bleConnectToScanResult(uint8_t index) {
 
   uint32_t generation = connectGeneration.fetch_add(1) + 1;
   connectPending.store(false);
-  connectScanDone.store(false);
   bleStopScan();
   return tryConnect(NimBLEAddress(std::string(r.address), r.addressType), r.name,
                     generation);
@@ -506,7 +502,6 @@ bool bleConnectToScanResult(uint8_t index) {
 void bleForgetDevice() {
   connectGeneration.fetch_add(1);
   connectPending.store(false);
-  connectScanDone.store(false);
   bleStopScan();
   if (pClient != nullptr && pClient->isConnected()) {
     pClient->disconnect();
@@ -552,7 +547,6 @@ void bleSetEnabled(bool enabled, bool persist) {
   if (!enabled) {
     connectGeneration.fetch_add(1);
     connectPending.store(false);
-    connectScanDone.store(false);
     bleStopScan();
     if (pClient != nullptr && pClient->isConnected()) {
       pClient->disconnect();
@@ -581,8 +575,7 @@ void bleManagerLoop() {
     engineHoursValid = false;
   }
 
-  if (connectPending.load() && connectScanDone.load()) {
-    connectScanDone.store(false);
+  if (connectPending.load() && !NimBLEDevice::getScan()->isScanning()) {
     connectPending.store(false);
     lastReconnectAttempt = millis();
     if (!bleEnabled || bleConnected ||
@@ -591,7 +584,9 @@ void bleManagerLoop() {
       Serial.println("[BLE] Pending engine-meter reconnect cancelled");
     } else {
       NimBLEAddress addr(std::string(pendingConnectAddress), pendingConnectAddressType);
-      tryConnect(addr, pendingConnectName, pendingConnectGeneration);
+      if (!tryConnect(addr, pendingConnectName, pendingConnectGeneration) && scanWanted) {
+        startScanBurst();  // keep the Scan screen's list refreshing
+      }
     }
     return;
   }
