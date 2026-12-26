@@ -26,8 +26,7 @@ void updateBattery() {
     batteryVoltage = BATT_EMA_ALPHA * rawVoltage + (1.0f - BATT_EMA_ALPHA) * batteryVoltage;
   }
 
-  float pct = (batteryVoltage - BATT_EMPTY_V) / (BATT_FULL_V - BATT_EMPTY_V) * 100.0f;
-  batteryPercent = (uint8_t)constrain(pct, 0.0f, 100.0f);
+  batteryPercent = batteryPercentFromVolts(batteryVoltage);
 
   static bool warned15 = false;
   static bool warned8 = false;

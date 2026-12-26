@@ -15,8 +15,6 @@
 // =====================================================
 #define BATT_ADC_PIN 4
 #define BATT_DIVIDER_RATIO 3.0f
-#define BATT_EMPTY_V 3.3f
-#define BATT_FULL_V 4.2f
 #define BATT_SAMPLE_MS 2000
 #define BATT_EMA_ALPHA 0.2f
 extern float batteryVoltage;
@@ -24,6 +22,34 @@ extern uint8_t batteryPercent;
 extern unsigned long lastBattSample;
 extern bool battInitialized;
 void updateBattery();
+
+// Approximate single-cell Li-ion discharge curve, lowest voltage first.
+// The top point is what a full cell reads on this board, not the 4.20 V
+// charge voltage.
+struct BattCurvePoint {
+  float volts;
+  float percent;
+};
+constexpr BattCurvePoint BATT_CURVE[] = {
+  { 3.30f, 0.0f },  { 3.50f, 5.0f },  { 3.61f, 10.0f }, { 3.69f, 20.0f },
+  { 3.73f, 30.0f }, { 3.77f, 40.0f }, { 3.80f, 50.0f }, { 3.85f, 60.0f },
+  { 3.92f, 70.0f }, { 3.98f, 80.0f }, { 4.04f, 90.0f }, { 4.09f, 100.0f }
+};
+constexpr size_t BATT_CURVE_POINTS = sizeof(BATT_CURVE) / sizeof(BATT_CURVE[0]);
+
+// Linear interpolation between curve points, rounded to the nearest percent.
+inline uint8_t batteryPercentFromVolts(float volts) {
+  if (!(volts > BATT_CURVE[0].volts)) return 0;  // also catches NaN
+  for (size_t i = 1; i < BATT_CURVE_POINTS; ++i) {
+    const BattCurvePoint& lo = BATT_CURVE[i - 1];
+    const BattCurvePoint& hi = BATT_CURVE[i];
+    if (volts < hi.volts) {
+      const float frac = (volts - lo.volts) / (hi.volts - lo.volts);
+      return static_cast<uint8_t>(lo.percent + frac * (hi.percent - lo.percent) + 0.5f);
+    }
+  }
+  return 100;
+}
 
 // =====================================================
 // SHTC3 AMBIENT SENSOR (+ cloud base estimate)
