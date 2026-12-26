@@ -312,7 +312,7 @@ void setup() {
 
     // The RTC is stored as UTC (see syncClockFromGPS()).
     time_t rtcEpoch;
-    if (utcTmToEpoch(rtcTm, rtcEpoch)) {
+    if (isPlausibleClockYear(rtcTm.tm_year + 1900) && utcTmToEpoch(rtcTm, rtcEpoch)) {
       struct timeval rtcTv = { .tv_sec = rtcEpoch, .tv_usec = 0 };
       settimeofday(&rtcTv, nullptr);
       clockSynced = true;
@@ -545,7 +545,7 @@ void loop() {
     (baroIsFresh() && isfinite(currentPressureAltStdM))
       ? currentPressureAltStdM * 3.28084f
       : gps.altitude.feet();
-  if (!gpsClockSyncedThisBoot && gps.date.isValid() && gps.time.isValid() && gps.date.age() < 2000 && gps.time.age() < 2000 && syncClockFromGPS()) {
+  if (!gpsClockSyncedThisBoot && gps.location.isValid() && gps.location.age() < 2000 && gps.date.isValid() && gps.time.isValid() && gps.date.age() < 2000 && gps.time.age() < 2000 && syncClockFromGPS()) {
     gpsClockSyncedThisBoot = true;
   }
   // Publish lat/lon/altitude together as one snapshot for the airspace

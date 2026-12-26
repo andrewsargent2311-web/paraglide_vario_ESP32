@@ -131,6 +131,9 @@ bool syncClockFromGPS() {
   if (!gps.date.isValid() || !gps.time.isValid()) {
     return false;
   }
+  if (!isPlausibleClockYear(gps.date.year())) {
+    return false;
+  }
 
   struct tm t = {};
 
@@ -161,9 +164,6 @@ bool syncClockFromGPS() {
 
   if (rtcOK && (lastRtcPush == 0 || millis() - lastRtcPush >= 5UL * 60UL * 1000UL)) {
 
-    // The installed PCF85063A library takes the two-digit RTC year.
-    uint8_t rtcYear = (uint8_t)((utcTm.tm_year + 1900) % 100);
-
     rtc.setTime(
       utcTm.tm_hour,
       utcTm.tm_min,
@@ -173,7 +173,7 @@ bool syncClockFromGPS() {
       utcTm.tm_wday,
       utcTm.tm_mday,
       utcTm.tm_mon + 1,
-      rtcYear);
+      (uint16_t)(utcTm.tm_year + 1900));  // library takes the full year
 
     lastRtcPush = millis();
   }

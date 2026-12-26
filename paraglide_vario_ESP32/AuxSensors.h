@@ -33,7 +33,7 @@ void updateBattery();
 // change its moisture), but the air temperature is, and that would make the cloud base
 // read too high (about +125 m per degree C of error). Set this to how many degrees C
 // your unit reads above a trusted thermometer after it has been on for ~10 minutes.
-#define SHT_SELF_HEAT_OFFSET_C 0.0f
+#define SHT_SELF_HEAT_OFFSET_C 2.0f
 #define CLOUD_BASE_SMOOTH_ALPHA 0.3f  // 0..1, lower = smoother (samples every SHT_SAMPLE_MS)
 #define SHT_SAMPLE_MS 10000
 extern Adafruit_SHTC3 shtc3;
@@ -47,6 +47,13 @@ void updateCloudBaseEstimate();
 // =====================================================
 // CLOCK / PCF85063 HARDWARE RTC
 // =====================================================
+// Years outside this range are a blank RTC or a GPS placeholder, not real time.
+constexpr int CLOCK_MIN_YEAR = 2026;
+constexpr int CLOCK_MAX_YEAR = 2069;
+constexpr bool isPlausibleClockYear(int year) {
+  return year >= CLOCK_MIN_YEAR && year <= CLOCK_MAX_YEAR;
+}
+
 // New Zealand timezone, including daylight saving.
 #define NZ_TIMEZONE "NZST-12NZDT,M9.5.0,M4.1.0/3"
 #define PCF85063_I2C_ADDR 0x51
